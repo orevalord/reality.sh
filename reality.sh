@@ -975,7 +975,7 @@ scan_targets() {
 
     info "Scan ${total} hosts: ${label} (threads: ${THREADS})..."
 
-    xargs -n1 -P "$THREADS" "$worker" < "$list_file" &
+    xargs -n1 -P "$THREADS" bash "$worker" < "$list_file" &
     local xpid=$!
 
     while kill -0 "$xpid" 2>/dev/null; do
