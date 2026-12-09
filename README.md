@@ -42,10 +42,18 @@ The script detects `apt`, `dnf`, `yum`, `apk`, `pacman`, or `zypper`. It checks 
 
 ## Usage
 
-Make the script executable:
+Download the latest script from the repository and make it executable:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/orevalord/reality.sh/main/reality.sh -o reality.sh
 chmod +x reality.sh
+```
+
+Or clone the repository:
+
+```bash
+git clone https://github.com/orevalord/reality.sh.git
+cd reality.sh
 ```
 
 If the script fails with `/usr/bin/env: ‘bash\r’`, the file has Windows line endings. Convert it:
