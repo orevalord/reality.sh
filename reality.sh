@@ -634,7 +634,7 @@ parse_cert_text() {
     local text="$1" rec
     rec=$(awk '
         function trim(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); return s }
-        function okname(s){ return s ~ /^[A-Za-z0-9*][A-Za-z0-9*._-]*\.[A-Za-z]{2,}$/ }
+        function okname(s){ return s ~ /^[A-Za-z0-9*][A-Za-z0-9*._-]*\.[A-Za-z][A-Za-z]+$/ }
         function attrname(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]*=.*/,"",s); return s }
         function attrval(s){ sub(/^[ \t]*[^=]*=[ \t]*/,"",s); return trim(s) }
         {
@@ -667,7 +667,7 @@ parse_cert_text() {
             }
 
             rest=line
-            while (match(rest, /DNS:[^,[:space:]]+/)) {
+            while (match(rest, /DNS:[^, \t]+/)) {
                 d=substr(rest, RSTART+4, RLENGTH-4); rest=substr(rest, RSTART+RLENGTH)
                 dns_count++
                 if (okname(d) && !seen[d]++) { sa[++sn]=d }
@@ -677,7 +677,7 @@ parse_cert_text() {
             self=(issblk==subjblk)?1:0
             list=""; if (okname(subcn)) list=subcn
             for (i=1;i<=sn;i++) if (sa[i]!=subcn) list=list ";" sa[i]
-            OFS="\037"
+            OFS=sprintf("%c",31)
             print sig, end, iorg, icn, subcn, self, ca+0, dns_count+0, list
         }
     ' <<<"$text")
