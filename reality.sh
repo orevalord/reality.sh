@@ -828,17 +828,12 @@ for name in "${names[@]}"; do
         parse_cert_text "$cert_text"
         parsed_cert="$cert"
         IFS=';' read -r -a ALL_NAMES <<<"$P_NAMES"
-        end_epoch=0
-        if [[ -n "$P_END" ]]; then
-            end_epoch=$(date -u -d "$P_END" +%s 2>/dev/null) || end_epoch=0
-        fi
-        now_epoch=$(date -u +%s)
-        if (( end_epoch > now_epoch )); then
-            cert_expired=0
-            days=$(( (end_epoch - now_epoch) / 86400 ))
-        else
-            cert_expired=1
-            days=0
+        cert_expired=0
+        openssl x509 -noout -checkend 0 <<<"$cert" >/dev/null 2>&1 || cert_expired=1
+        days=0
+        if end_epoch=$(date -u -d "$P_END" +%s 2>/dev/null); then
+            now_epoch=$(date -u +%s)
+            (( end_epoch > now_epoch )) && days=$(( (end_epoch - now_epoch) / 86400 ))
         fi
     fi
 
