@@ -31,7 +31,7 @@
 #   ./reality.sh --cidr 203.0.113.0/24
 #   ./reality.sh --addr 203.0.113.10
 #   ./reality.sh --in targets.txt
-#   ./reality.sh --thread 40 --timeout 4 --top 20 --out result.csv
+#   ./reality.sh --thread 16 --timeout 4 --top 20 --out result.csv
 #   ./reality.sh --help
 #
 # Exit codes:
@@ -87,7 +87,7 @@ TOP_N="${TOP_N:-0}"              # Rows in the table. 0 shows all rows.
 STRICT="${STRICT:-1}"            # 1 = same subnet only.
 MAX_PING="${MAX_PING:-500}"      # Maximum RTT in ms.
 PORT="${PORT:-443}"              # Target TCP port.
-THREADS="${THREADS:-40}"         # Parallel checks.
+THREADS="${THREADS:-16}"         # Parallel checks.
 TIMEOUT="${TIMEOUT:-4}"          # TLS timeout in seconds.
 OUT_CSV="${OUT_CSV:-}"           # CSV output file. Empty = no file.
 MAX_HOSTS="${MAX_HOSTS:-4096}"   # Maximum number of addresses.
@@ -627,13 +627,67 @@ cert_names() {
       | awk '!seen[$0]++' | head -n "$limit"
 }
 
+# Parse one certificate text dump into cached fields. The caller runs
+# `openssl x509 -noout -text` once per distinct PEM, so a host with several
+# names does not pay for a full parse for each name.
+parse_cert_text() {
+    local text="$1" rec
+    rec=$(awk '
+        function trim(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); return s }
+        function okname(s){ return s ~ /^[A-Za-z0-9*][A-Za-z0-9*._-]*\.[A-Za-z]{2,}$/ }
+        function attrname(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]*=.*/,"",s); return s }
+        function attrval(s){ sub(/^[ \t]*[^=]*=[ \t]*/,"",s); return trim(s) }
+        {
+            line=$0
+            if (line ~ /^[ \t]*Signature Algorithm:/ && sig=="") {
+                v=line; sub(/^[ \t]*Signature Algorithm:[ \t]*/,"",v); sig=trim(v); next
+            }
+            if (line ~ /^[ \t]*Not After :/) {
+                v=line; sub(/^[ \t]*Not After :[ \t]*/,"",v); end=trim(v); next
+            }
+            if (line ~ /^[ \t]*Issuer:[ \t]*$/) { sec="issuer"; next }
+            if (line ~ /^[ \t]*Subject:[ \t]*$/) { sec="subject"; next }
+            if (line ~ /^[ \t]*X509v3 Basic Constraints/) { sec="ca"; next }
+
+            if (sec=="issuer" || sec=="subject") {
+                if (line ~ /^[ \t]+[A-Za-z][A-Za-z0-9]*[ \t]*=/) {
+                    n=attrname(line); v=attrval(line)
+                    if (sec=="issuer") {
+                        issblk=issblk n "=" v ";"
+                        if (n=="organizationName") iorg=v
+                        if (n=="commonName") icn=v
+                    } else {
+                        subjblk=subjblk n "=" v ";"
+                        if (n=="commonName") subcn=v
+                    }
+                } else { sec="" }
+            } else if (sec=="ca") {
+                if (line ~ /CA:TRUE/) ca=1
+                sec=""
+            }
+
+            rest=line
+            while (match(rest, /DNS:[^,[:space:]]+/)) {
+                d=substr(rest, RSTART+4, RLENGTH-4); rest=substr(rest, RSTART+RLENGTH)
+                dns_count++
+                if (okname(d) && !seen[d]++) { sa[++sn]=d }
+            }
+        }
+        END {
+            self=(issblk==subjblk)?1:0
+            list=""; if (okname(subcn)) list=subcn
+            for (i=1;i<=sn;i++) if (sa[i]!=subcn) list=list ";" sa[i]
+            OFS="\037"
+            print sig, end, iorg, icn, subcn, self, ca+0, dns_count+0, list
+        }
+    ' <<<"$text")
+    IFS=$'\037' read -r P_SIG P_END P_IORG P_ICN P_CN P_SELF P_CA P_SANCOUNT P_NAMES <<<"$rec"
+}
+
 cert_covers() {
-    local name="$1" cert="$2" d suffix
-    local list=()
-    while IFS= read -r d; do
-        [[ -n "$d" ]] && list+=("$d")
-    done < <(cert_names "$cert" 100000)
-    for d in ${list[@]+"${list[@]}"}; do
+    local name="$1" d suffix
+    for d in ${ALL_NAMES[@]+"${ALL_NAMES[@]}"}; do
+        [[ -z "$d" ]] && continue
         [[ "$d" == "$name" ]] && return 0
         if [[ "$d" == \*.* ]]; then
             suffix="${d#\*}"
@@ -664,15 +718,6 @@ http_probe() {
         --resolve "$name:$port:$ip" \
         -w '%{http_code} %{http_version}' \
         "https://$name:$port/" 2>/dev/null || true
-}
-
-cert_days() {
-    local end e now
-    end=$(openssl x509 -noout -enddate <<<"$1" 2>/dev/null | cut -d= -f2-)
-    [[ -n "$end" ]] || { echo 0; return; }
-    e=$(date -u -d "$end" +%s 2>/dev/null) || { echo 0; return; }
-    now=$(date -u +%s)
-    echo $(( (e - now) / 86400 ))
 }
 
 # --- Ping once -------------------------------------------------------------
@@ -754,6 +799,9 @@ fi
 
 best_score=-1
 best_line=""
+parsed_cert=""
+cert_expired=0
+ALL_NAMES=()
 
 for name in "${names[@]}"; do
     [[ -z "$name" ]] && continue
@@ -766,21 +814,38 @@ for name in "${names[@]}"; do
 
     cert=$(leaf_cert <<<"$out")
     [[ -n "$cert" ]] || continue
-    grep -q 'New, TLSv1.3' <<<"$out" || continue
-    grep -q 'ALPN protocol: h2' <<<"$out" || continue
+    [[ "$out" == *'New, TLSv1.3'* ]] || continue
+    [[ "$out" == *'ALPN protocol: h2'* ]] || continue
 
     x25519=0
-    grep -qi 'Server Temp Key:.*X25519' <<<"$out" && x25519=1
+    [[ "${out,,}" == *'server temp key:'*'x25519'* ]] && x25519=1
     if (( ! x25519 )) && [[ "$allow_no_x25519" != "1" ]]; then continue; fi
 
-    cert_covers "$name" "$cert" || continue
-
-    if ! openssl x509 -noout -checkend 0 <<<"$cert" >/dev/null 2>&1; then
-        continue
+    # One openssl parse per distinct certificate. Every name that reuses the
+    # same PEM is served from these cached fields.
+    if [[ "$cert" != "$parsed_cert" ]]; then
+        cert_text=$(openssl x509 -noout -text -nameopt multiline <<<"$cert" 2>/dev/null)
+        parse_cert_text "$cert_text"
+        parsed_cert="$cert"
+        IFS=';' read -r -a ALL_NAMES <<<"$P_NAMES"
+        end_epoch=0
+        if [[ -n "$P_END" ]]; then
+            end_epoch=$(date -u -d "$P_END" +%s 2>/dev/null) || end_epoch=0
+        fi
+        now_epoch=$(date -u +%s)
+        if (( end_epoch > now_epoch )); then
+            cert_expired=0
+            days=$(( (end_epoch - now_epoch) / 86400 ))
+        else
+            cert_expired=1
+            days=0
+        fi
     fi
 
-    san_count=$(openssl x509 -noout -ext subjectAltName <<<"$cert" 2>/dev/null \
-        | grep -o 'DNS:' | wc -l | tr -d ' ')
+    (( cert_expired )) && continue
+    cert_covers "$name" || continue
+
+    san_count=$P_SANCOUNT
     if [[ "$strict" == "1" && "$allow_suspect" != "1" ]] && (( san_count == 0 )); then
         continue
     fi
@@ -789,30 +854,16 @@ for name in "${names[@]}"; do
     [[ -z "$verify" ]] && verify="unknown"
     vcode="${verify%% *}"
 
-    issuer_full=$(openssl x509 -noout -issuer -nameopt RFC2253 <<<"$cert" 2>/dev/null)
-    subject_full=$(openssl x509 -noout -subject -nameopt RFC2253 <<<"$cert" 2>/dev/null)
-    issuer_org=$(openssl x509 -noout -issuer -nameopt multiline <<<"$cert" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*organizationName[[:space:]]*=[[:space:]]*//p' | head -n1)
-    issuer_cn=$(openssl x509 -noout -issuer -nameopt multiline <<<"$cert" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | head -n1)
+    issuer_org="$P_IORG"
+    issuer_cn="$P_ICN"
     [[ -z "$issuer_org" ]] && issuer_org="$issuer_cn"
     [[ -z "$issuer_cn" ]] && issuer_cn="$issuer_org"
 
-    sig=$(openssl x509 -noout -text <<<"$cert" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*Signature Algorithm:[[:space:]]*//p' | head -n1)
+    sig="$P_SIG"
     key=$(sed -n 's/.*Server Temp Key:[[:space:]]*\([A-Za-z0-9-]*\).*/\1/p' <<<"$out" | head -n1)
-    days=$(cert_days "$cert")
 
-    iss_norm=$(sed 's/^issuer=//' <<<"$issuer_full" | tr -d ' ')
-    sub_norm=$(sed 's/^subject=//' <<<"$subject_full" | tr -d ' ')
-    selfsigned=0
-    [[ -n "$iss_norm" && "$iss_norm" == "$sub_norm" ]] && selfsigned=1
-
-    ca=0
-    if openssl x509 -noout -text <<<"$cert" 2>/dev/null \
-        | sed -n '/X509v3 Basic Constraints/,+1p' | grep -q 'CA:TRUE'; then
-        ca=1
-    fi
+    selfsigned=$P_SELF
+    ca=$P_CA
 
     wild=0
     [[ "$name" == \*.* ]] && wild=1
@@ -885,8 +936,12 @@ for name in "${names[@]}"; do
     [[ ! "$http_code" =~ ^[1-5][0-9][0-9]$ ]] && flags+="no-http,"
     flags="${flags%,}"
 
-    sans=$(cert_names "$cert" | tr '\n' ';')
-    sans="${sans%;}"
+    sans=""
+    for ((sans_i = 0; sans_i < ${#ALL_NAMES[@]} && sans_i < max_sans; sans_i++)); do
+        [[ -n "${ALL_NAMES[$sans_i]}" ]] || continue
+        [[ -n "$sans" ]] && sans+=";"
+        sans+="${ALL_NAMES[$sans_i]}"
+    done
 
     line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$ip" "$rtt" "$name" "$issuer_org" "$issuer_cn" "$key" "$sig" \
@@ -963,7 +1018,7 @@ Target selection:
 
 Options:
   --port N           TCP port. Default: 443.
-  --thread N         Parallel checks. Default: 40.
+  --thread N         Parallel checks. Default: 16.
   --timeout N        TLS timeout in seconds. Default: 4.
   --top N            Show N rows. 0 shows all rows. Default: 0.
   --max-ping N       Maximum RTT in ms. Default: 500.

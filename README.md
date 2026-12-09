@@ -72,7 +72,7 @@ Without arguments, the script finds the external IP of the VPS. It reads the loc
 ./reality.sh --in targets.txt
 
 # Write a CSV file and show 20 rows
-./reality.sh --thread 40 --timeout 4 --top 20 --out result.csv
+./reality.sh --thread 16 --timeout 4 --top 20 --out result.csv
 
 # Show targets that fail the strict checks
 ./reality.sh --allow-suspect
@@ -98,7 +98,7 @@ A domain line resolves up to 16 A records. The script scans each address and use
 | `--addr IP\|CIDR\|DOMAIN` | none | Scan this target. An IP uses its `/24`. |
 | `--in FILE` | none | Read targets from a file. |
 | `--port N` | `443` | Target TCP port. |
-| `--thread N` | `40` | Number of parallel checks. Range: 1 to 512. |
+| `--thread N` | `16` | Number of parallel checks. Range: 1 to 512. |
 | `--timeout N` | `4` | TLS timeout in seconds. Range: 1 to 60. |
 | `--top N` | `0` | Rows in the table. `0` shows all rows. |
 | `--max-ping N` | `500` | Maximum RTT in milliseconds. |
