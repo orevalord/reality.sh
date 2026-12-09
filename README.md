@@ -48,6 +48,12 @@ Make the script executable:
 chmod +x reality.sh
 ```
 
+If the script fails with `/usr/bin/env: ‘bash\r’`, the file has Windows line endings. Convert it:
+
+```bash
+sed -i 's/\r$//' reality.sh
+```
+
 Run the scan:
 
 ```bash
