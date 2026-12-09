@@ -943,7 +943,7 @@ for name in "${names[@]}"; do
         sans+="${ALL_NAMES[$sans_i]}"
     done
 
-    line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    line=$(printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
         "$ip" "$rtt" "$name" "$issuer_org" "$issuer_cn" "$key" "$sig" \
         "$http_code" "$http_ver" "$rel" "$ptr" "$score" "$days" "$vcode" "$flags" "$sans")
 
@@ -1251,14 +1251,14 @@ main() {
     : > "$RANK_FILE"
 
     info "Check DNS and HTTP for the candidates..."
-    while IFS=$'\t' read -r ip rtt sni org icn key sig hcode hver rel ptr score days vcode flags sans; do
+    while IFS=$'\037' read -r ip rtt sni org icn key sig hcode hver rel ptr score days vcode flags sans; do
         tier=$(tier_of "$ip")
         [[ "$STRICT" == "1" && "$tier" != "1" ]] && continue
         if [[ "$rtt" != "9999" ]] && awk -v r="$rtt" -v m="$MAX_PING" 'BEGIN{exit !(r>m)}'; then
             continue
         fi
         n_done=$((n_done + 1))
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
             "$tier" "$score" "$rtt" "$ip" "$sni" "$rel" "$hcode" "$hver" \
             "$org" "$icn" "$key" "$sig" "$days" "$vcode" "$ptr" "$sans" "$flags" \
             >> "$RANK_FILE"
@@ -1276,14 +1276,14 @@ main() {
     fi
     ok "Candidates after filtering: $kept"
 
-    local sort_cmd=(sort -t$'\t' -k1,1n -k2,2nr -k3,3n)
+    local sort_cmd=(sort -t$'\037' -k1,1n -k2,2nr -k3,3n)
 
     # --- CSV --------------------------------------------------------------
     if [[ -n "$OUT_CSV" ]]; then
         {
             printf 'IP,SNI,SCORE,RTT_MS,TIER,DNS_MATCH,PTR,HTTP_CODE,HTTP_VERSION,ISSUER,ISSUER_CN,TLS,ALPN,KEY_EXCHANGE,SIG_ALG,CERT_DAYS,CERT_VERIFY,SANS,FLAGS,DEST\n'
             LC_ALL=C "${sort_cmd[@]}" "$RANK_FILE" | \
-            while IFS=$'\t' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
+            while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
                 printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s","%s",1.3,h2,%s,%s,%s,%s,"%s","%s",%s:%s\n' \
                     "$ip" "$sni" "$score" "$rtt" "$(tier_label "$tier")" "$rel" \
                     "$ptr" "$hcode" "$hver" "$org" "$icn" "$key" "$sig" "$days" \
@@ -1311,7 +1311,7 @@ main() {
     hr 70
 
     local rank=0 sc_col sc_str rtt_s http_s issuer_s
-    while IFS=$'\t' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
+    while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
         rank=$((rank + 1))
         [[ "$TOP_N" -gt 0 && "$rank" -gt "$TOP_N" ]] && break
 
@@ -1340,7 +1340,7 @@ main() {
     # --- Top 3 REALITY targets -------------------------------------------
     box_header "TOP 3 REALITY TARGETS" "$(badge green 'TLS 1.3') $(badge cyan 'h2') $(badge yellow 'X25519')"
     local r=0 rr
-    while IFS=$'\t' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
+    while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
         r=$((r + 1))
         (( r > 3 )) && break
         rr="${rtt} ms"; [[ "$rtt" == "9999" ]] && rr="unknown"
