@@ -97,6 +97,7 @@ MIN_SCORE="${MIN_SCORE:-40}"     # Minimum score to keep a candidate.
 JITTER_MS="${JITTER_MS:-0}"      # Maximum random delay in ms.
 SHUFFLE="${SHUFFLE:-1}"          # 1 = mix the target order.
 TRANSPORT="${TRANSPORT:-raw}"   # auto, raw, or xhttp.
+XHTTP_PATH="${XHTTP_PATH:-/}"    # Path for the XHTTP stream-up probe.
 ALLOW_SUSPECT="${ALLOW_SUSPECT:-0}"
 ALLOW_NO_X25519="${ALLOW_NO_X25519:-0}"
 ASSUME_YES="${ASSUME_YES:-0}"
@@ -565,6 +566,7 @@ allow_no_x25519="${ALLOW_NO_X25519:-0}"
 pop_file="${POPULAR_FILE:-}"
 jitter="${JITTER_MS:-0}"
 transport="${TRANSPORT:-raw}"
+xhttp_path="${XHTTP_PATH:-/}"
 
 finish() { printf '.\n' >> "$DONE_FILE" 2>/dev/null || true; }
 trap finish EXIT
@@ -799,7 +801,7 @@ xhttp_probe() {
                 --resolve "$name:$port:$ip" \
                 -o /dev/null \
                 -w '%{http_code} %{http_version} %{time_starttransfer} %{time_total}' \
-                "https://$name:$port/" 2>/dev/null
+                "https://$name:$port$xhttp_path" 2>/dev/null
         )
         rc=$?
         read -r code ver start total <<<"$out"
@@ -1076,7 +1078,7 @@ scan_targets() {
     : > "$DONE_FILE"
     : > "$RESULT_FILE"
     export PORT TIMEOUT RESULT_FILE DONE_FILE REF_IP REF_PREFIX STRICT
-    export ALLOW_SUSPECT POPULAR_FILE MAX_SANS MIN_SCORE ALLOW_NO_X25519 JITTER_MS TRANSPORT
+    export ALLOW_SUSPECT POPULAR_FILE MAX_SANS MIN_SCORE ALLOW_NO_X25519 JITTER_MS TRANSPORT XHTTP_PATH
 
     info "Scan ${total} hosts: ${label} (threads: ${THREADS})..."
 
@@ -1144,6 +1146,7 @@ Options:
   --min-score N      Minimum score. Default: 40.
   --jitter N         Add a random delay from 0 to N ms before each check.
   --transport MODE   Prefer raw TCP or XHTTP. auto, raw, or xhttp. Default: raw.
+  --path PATH        XHTTP path for the stream-up probe. Default: /.
   --allow-suspect    Keep targets that fail the strict checks.
   --strict           Use only the same subnet. This is the default.
   --no-shuffle       Do not shuffle the target list.
@@ -1152,7 +1155,7 @@ Options:
 
 Environment:
   TOP_N, MAX_PING, PORT, THREADS, TIMEOUT, OUT_CSV, MAX_HOSTS, MIN_SCORE,
-  JITTER_MS, TRANSPORT, ASSUME_YES, NO_COLOR
+  JITTER_MS, TRANSPORT, XHTTP_PATH, ASSUME_YES, NO_COLOR
 
 Checks:
   TCP connect, TLS 1.3, ALPN h2, X25519, certificate validity, certificate
@@ -1186,6 +1189,7 @@ main() {
             --min-score)  MIN_SCORE="${2:-}"; MIN_SCORE_EXPLICIT=1; shift 2 ;;
             --jitter)     JITTER_MS="${2:-}"; shift 2 ;;
             --transport)  TRANSPORT="${2:-}"; shift 2 ;;
+            --path)       XHTTP_PATH="${2:-}"; shift 2 ;;
             --allow-suspect) ALLOW_SUSPECT=1; shift ;;
             --strict)     STRICT=1; STRICT_EXPLICIT=1; shift ;;
             --no-shuffle) SHUFFLE=0; shift ;;
@@ -1208,6 +1212,7 @@ main() {
         auto|raw|xhttp) ;;
         *) die "TRANSPORT must be auto, raw, or xhttp." ;;
     esac
+    [[ "$XHTTP_PATH" == /* ]] || die "XHTTP_PATH must start with /."
 
     if [[ "$ALLOW_SUSPECT" == "1" && "$MIN_SCORE_EXPLICIT" == "0" ]]; then
         MIN_SCORE=0
@@ -1351,6 +1356,7 @@ main() {
     kv "Threads:"      "$THREADS"
     kv "Max RTT:"      "${MAX_PING} ms"
     kv "Transport:"    "$TRANSPORT"
+    [[ "$TRANSPORT" != "raw" ]] && kv "XHTTP path:" "$XHTTP_PATH"
     kv "Strict mode:"  "$([[ "$STRICT" == "1" ]] && echo yes || echo no)"
     echo
 

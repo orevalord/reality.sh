@@ -95,6 +95,9 @@ Without arguments, the script finds the external IP of the VPS. It reads the loc
 # Require a stream-up POST for XHTTP
 ./reality.sh --transport xhttp
 
+# Verify a non-root XHTTP path
+./reality.sh --transport xhttp --path /yourpath
+
 # Probe XHTTP and give it a bonus
 ./reality.sh --transport auto
 ```
@@ -128,6 +131,7 @@ A domain line resolves up to 16 A records. The script scans each address and use
 | `--min-score N` | `40` | Minimum score for a candidate. |
 | `--jitter N` | `0` | Maximum random delay in milliseconds before each check. |
 | `--transport MODE` | `raw` | Transport preference: `raw`, `xhttp`, or `auto`. `raw` checks TCP/TLS only. `xhttp` requires a successful stream-up POST. `auto` probes XHTTP, adds the `xhttp` flag, and gives a small score bonus. |
+| `--path PATH` | `/` | XHTTP path for the stream-up probe. Use the same value as `xhttpSettings.path` on the server. |
 | `--allow-suspect` | off | Keep targets that fail the strict checks. This sets the minimum score to `0` when `--min-score` is not given. |
 | `--strict` | on | Use only the same subnet. |
 | `--no-shuffle` | off | Do not shuffle the target list. |
@@ -142,6 +146,7 @@ The script accepts `--no-expand` and ignores it. The `--expand` option prints a 
 | `TOP_N`, `MAX_PING`, `PORT`, `THREADS`, `TIMEOUT` | Same effect as the matching options. |
 | `OUT_CSV`, `MAX_HOSTS`, `MIN_SCORE`, `JITTER_MS` | Same effect as the matching options. |
 | `STRICT`, `SHUFFLE`, `ALLOW_SUSPECT`, `TRANSPORT` | Same effect as the matching options. |
+| `XHTTP_PATH` | Same effect as `--path`. |
 | `ASSUME_YES=1` | Install missing packages without a prompt. |
 | `NO_COLOR=1` | Disable color output. |
 
@@ -163,7 +168,7 @@ Command-line options override the environment variables.
 
 ### XHTTP stream-up
 
-`--transport xhttp` and `--transport auto` send a POST with a body that stays open while the response starts. The check follows the stream-up conditions:
+`--transport xhttp` and `--transport auto` send a POST with a body that stays open while the response starts. The path comes from `--path` and must match `xhttpSettings.path` on the server; the default is `/`. The check follows the stream-up conditions:
 
 - an HTTP/1.1 chunked body or HTTP/2 DATA frames;
 - no `Content-Length`;
@@ -172,6 +177,8 @@ Command-line options override the environment variables.
 - no early connection close.
 
 A buffering proxy or CDN can accept a normal POST and still fail this check, because the response arrives only after the whole body. That is intentional: the mode looks for a real stream-up endpoint, not just any POST handler.
+
+The XHTTP path is a shared secret, not a discoverable value. The server does not advertise it; a wrong path usually returns the website, a 404, or a 405. Set the path in the server config and pass the same value with `--path`.
 
 ## Output
 
