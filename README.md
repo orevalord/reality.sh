@@ -22,6 +22,7 @@ Find a same-subnet SNI and destination for VLESS REALITY.
 
 - 🎯 Scans the VPS subnet by default and keeps targets in the same prefix.
 - 🔐 Requires TLS 1.3, ALPN `h2`, and X25519. REALITY needs these properties.
+- 🔌 Checks raw TCP by default and can require or prefer XHTTP stream-up POST.
 - 📜 Checks the certificate expiry, the SAN coverage, the issuer, and the CA status.
 - 🌐 In strict mode, requires the SNI to resolve to the scanned host or to an address in the same prefix.
 - 🚫 In strict mode, rejects self-signed certificates, CA certificates, DNS fronting, and hosts without an HTTPS response.
@@ -90,6 +91,12 @@ Without arguments, the script finds the external IP of the VPS. It reads the loc
 
 # Show targets that fail the strict checks
 ./reality.sh --allow-suspect
+
+# Require a stream-up POST for XHTTP
+./reality.sh --transport xhttp
+
+# Probe XHTTP and give it a bonus
+./reality.sh --transport auto
 ```
 
 ### Target file
@@ -120,6 +127,7 @@ A domain line resolves up to 16 A records. The script scans each address and use
 | `--out FILE` | none | Write a CSV file. |
 | `--min-score N` | `40` | Minimum score for a candidate. |
 | `--jitter N` | `0` | Maximum random delay in milliseconds before each check. |
+| `--transport MODE` | `raw` | Transport preference: `raw`, `xhttp`, or `auto`. `raw` checks TCP/TLS only. `xhttp` requires a successful stream-up POST. `auto` probes XHTTP, adds the `xhttp` flag, and gives a small score bonus. |
 | `--allow-suspect` | off | Keep targets that fail the strict checks. This sets the minimum score to `0` when `--min-score` is not given. |
 | `--strict` | on | Use only the same subnet. |
 | `--no-shuffle` | off | Do not shuffle the target list. |
@@ -133,7 +141,7 @@ The script accepts `--no-expand` and ignores it. The `--expand` option prints a 
 |---|---|
 | `TOP_N`, `MAX_PING`, `PORT`, `THREADS`, `TIMEOUT` | Same effect as the matching options. |
 | `OUT_CSV`, `MAX_HOSTS`, `MIN_SCORE`, `JITTER_MS` | Same effect as the matching options. |
-| `STRICT`, `SHUFFLE`, `ALLOW_SUSPECT` | Same effect as the matching options. |
+| `STRICT`, `SHUFFLE`, `ALLOW_SUSPECT`, `TRANSPORT` | Same effect as the matching options. |
 | `ASSUME_YES=1` | Install missing packages without a prompt. |
 | `NO_COLOR=1` | Disable color output. |
 
@@ -149,17 +157,29 @@ Command-line options override the environment variables.
 3. **Probe each host.** The script sends one ping. It opens a TLS 1.3 connection without SNI and reads the certificate names. If the handshake fails, it uses the PTR name.
 4. **Test each name.** The script opens a TLS 1.3 connection with the name as SNI. It requires ALPN `h2` and the X25519 key exchange. It requires a valid certificate that covers the name.
 5. **Check ownership.** The script resolves the name. In strict mode, the name must point to the scanned host or to an address in the same prefix. The result is `exact`, `subnet`, `elsewhere`, or `none`.
-6. **Check HTTP.** The script sends an HTTPS request to the scanned IP with the name as SNI. It records the status code. In strict mode, it requires a code from 100 to 599.
-7. **Score and rank.** The script adds points for an exact DNS match, a forward-confirmed PTR record, a verified certificate chain, a known CA, and a valid HTTP response. It subtracts points for a DNS mismatch, a wildcard name, a popular name that does not point to the host, a suspicious TLD, a short certificate life, and other weak signals.
+6. **Check HTTP and transport.** The script sends an HTTPS request to the scanned IP with the name as SNI. It records the status code. In strict mode, it requires a code from 100 to 599. With `--transport xhttp` or `auto`, it also sends a stream-up POST: an HTTP/1.1 chunked body or HTTP/2 DATA frames, a body that stays open, and a 2xx response that starts before the body ends. A buffered POST, a 405/411/413/415, or an early close is rejected.
+7. **Score and rank.** The script adds points for an exact DNS match, a forward-confirmed PTR record, a verified certificate chain, a known CA, a valid HTTP response, and XHTTP support in `auto` mode. It subtracts points for a DNS mismatch, a wildcard name, a popular name that does not point to the host, a suspicious TLD, a short certificate life, and other weak signals.
 8. **Write the output.** The script writes the CSV file when you use `--out`. It writes the ranked table and the top 3 REALITY values.
+
+### XHTTP stream-up
+
+`--transport xhttp` and `--transport auto` send a POST with a body that stays open while the response starts. The check follows the stream-up conditions:
+
+- an HTTP/1.1 chunked body or HTTP/2 DATA frames;
+- no `Content-Length`;
+- a 2xx response that starts before the request body ends;
+- no `405`, `411`, `413`, or `415`;
+- no early connection close.
+
+A buffering proxy or CDN can accept a normal POST and still fail this check, because the response arrives only after the whole body. That is intentional: the mode looks for a real stream-up endpoint, not just any POST handler.
 
 ## Output
 
-The table shows the rank, IP address, SNI, score, RTT, DNS relation, HTTP status, and issuer.
+The table shows the rank, IP address, SNI, score, RTT, DNS relation, HTTP status, transport, and issuer.
 
 ```text
-  #   IP              SNI                            SCORE RTT    DNS       HTTP    ISSUER
-  1   203.0.113.10    example.com                    100   12.3   exact     200 2   Example CA
+  #   IP              SNI                            SCORE RTT    DNS       HTTP    TRANSPORT  ISSUER
+  1   203.0.113.10    example.com                    100   12.3   exact     200 2   raw        Example CA
 ```
 
 The top 3 block shows values for the REALITY configuration.
@@ -169,19 +189,23 @@ The top 3 block shows values for the REALITY configuration.
     dest:          203.0.113.10:443
     serverNames:   ["example.com"]
     serverName:    example.com
+    transport:     raw
 ```
 
 The CSV file has these columns:
 
 ```text
-IP,SNI,SCORE,RTT_MS,TIER,DNS_MATCH,PTR,HTTP_CODE,HTTP_VERSION,ISSUER,ISSUER_CN,TLS,ALPN,KEY_EXCHANGE,SIG_ALG,CERT_DAYS,CERT_VERIFY,SANS,FLAGS,DEST
+IP,SNI,SCORE,RTT_MS,TIER,DNS_MATCH,PTR,HTTP_CODE,HTTP_VERSION,ISSUER,ISSUER_CN,TLS,ALPN,KEY_EXCHANGE,SIG_ALG,CERT_DAYS,CERT_VERIFY,SANS,FLAGS,TRANSPORT,DEST
 ```
 
 - `TIER` is `same subnet`, `same /16`, or `external`.
 - `DNS_MATCH` is `exact`, `subnet`, `elsewhere`, or `none`.
 - `CERT_VERIFY` is the OpenSSL verify code. `0` means the chain is valid.
-- `FLAGS` lists these values when they apply: `wildcard`, `popular`, `selfsigned`, `ca`, `unverified`, `dns-mismatch`, `no-http`.
+- `FLAGS` lists these values when they apply: `wildcard`, `popular`, `selfsigned`, `ca`, `unverified`, `dns-mismatch`, `no-http`, `xhttp`.
+- `TRANSPORT` is `raw` or `raw+xhttp`.
 - `DEST` is the value for the REALITY `dest` field.
+
+> `--transport xhttp` checks the scanned host as an XHTTP front. In REALITY, XHTTP is the client-to-server transport; the `dest` itself only needs a valid TLS site. Use this mode when the host also terminates XHTTP, not when it is only a TLS fallback.
 
 ## Limitations
 

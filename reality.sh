@@ -96,6 +96,7 @@ MAX_SANS=8                       # Maximum names to test for one host.
 MIN_SCORE="${MIN_SCORE:-40}"     # Minimum score to keep a candidate.
 JITTER_MS="${JITTER_MS:-0}"      # Maximum random delay in ms.
 SHUFFLE="${SHUFFLE:-1}"          # 1 = mix the target order.
+TRANSPORT="${TRANSPORT:-raw}"   # auto, raw, or xhttp.
 ALLOW_SUSPECT="${ALLOW_SUSPECT:-0}"
 ALLOW_NO_X25519="${ALLOW_NO_X25519:-0}"
 ASSUME_YES="${ASSUME_YES:-0}"
@@ -563,11 +564,17 @@ min_score="${MIN_SCORE:-40}"
 allow_no_x25519="${ALLOW_NO_X25519:-0}"
 pop_file="${POPULAR_FILE:-}"
 jitter="${JITTER_MS:-0}"
+transport="${TRANSPORT:-raw}"
 
 finish() { printf '.\n' >> "$DONE_FILE" 2>/dev/null || true; }
 trap finish EXIT
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+CURL_H2=0
+if [[ "$transport" != "raw" ]]; then
+    curl -V 2>/dev/null | grep -q 'HTTP2' && CURL_H2=1
+fi
 
 if [[ "$jitter" =~ ^[0-9]+$ ]] && (( jitter > 0 )); then
     jms=$((RANDOM % jitter))
@@ -772,6 +779,43 @@ http_probe() {
         "https://$name:$port/" 2>/dev/null || true
 }
 
+# XHTTP stream-up needs a POST whose body stays open while the server starts
+# the response. Chunked HTTP/1.1 or HTTP/2 DATA frames are both valid. A server
+# that buffers the request gets time_starttransfer after the whole body; a
+# server that closes before the body ends is not usable for stream-up.
+xhttp_probe() {
+    local name="$1" out rc code ver start total mode
+    local modes=() delay=1.0
+    [[ "$name" == *"*"* ]] && return 1
+    (( CURL_H2 )) && modes+=(--http2)
+    modes+=(--http1.1)
+    for mode in "${modes[@]}"; do
+        out=$(
+            { printf '%01024d' 0; sleep "$delay"; printf 'y'; } | \
+            curl -sS -k -N "$mode" -T - -X POST \
+                -H 'Content-Type: application/octet-stream' \
+                -H 'Expect:' \
+                --noproxy '*' --max-time "$tmo" \
+                --resolve "$name:$port:$ip" \
+                -o /dev/null \
+                -w '%{http_code} %{http_version} %{time_starttransfer} %{time_total}' \
+                "https://$name:$port/" 2>/dev/null
+        )
+        rc=$?
+        read -r code ver start total <<<"$out"
+        # rc 0: the body completed. rc 28: the server kept the stream open
+        # until the timeout. rc 23/55 means the server closed too early.
+        if { (( rc == 0 || rc == 28 )); } \
+            && [[ "$code" =~ ^2[0-9][0-9]$ ]] \
+            && awk -v s="$start" -v t="$total" 'BEGIN{exit !(s+0 < t+0-0.25)}'; then
+            XHTTP_CODE="$code"
+            XHTTP_VER="$ver"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # --- Ping once -------------------------------------------------------------
 rtt=""
 if have ping; then
@@ -927,6 +971,7 @@ for name in "${names[@]}"; do
         [[ "$http" == "$http_code" ]] && http_ver=""
     fi
 
+    xhttp=0
     fcrdns=0
     if [[ -n "$ptr" ]]; then
         while IFS= read -r a; do
@@ -940,6 +985,12 @@ for name in "${names[@]}"; do
         [[ "$http_code" =~ ^[1-5][0-9][0-9]$ ]] || continue
         (( selfsigned || ca )) && continue
         if (( pop )) && [[ "$rel" != "exact" && "$rel" != "subnet" ]]; then continue; fi
+    fi
+
+    # --- Transport: raw is already covered by the TLS checks ---------------
+    if [[ "$transport" != "raw" ]]; then
+        xhttp_probe "$name" && xhttp=1
+        if [[ "$transport" == "xhttp" && "$xhttp" != "1" ]]; then continue; fi
     fi
 
     # --- Score: higher is safer -------------------------------------------
@@ -969,6 +1020,7 @@ for name in "${names[@]}"; do
     (( days < 14 )) && score=$((score - 5))
     (( selfsigned )) && score=$((score - 40))
     (( ca )) && score=$((score - 20))
+    (( xhttp )) && score=$((score + 5))
     (( score > 100 )) && score=100
     (( score < 0 )) && score=0
     (( score < min_score )) && continue
@@ -981,6 +1033,7 @@ for name in "${names[@]}"; do
     [[ "$vcode" != "0" ]] && flags+="unverified,"
     [[ "$rel" == "elsewhere" || "$rel" == "none" ]] && flags+="dns-mismatch,"
     [[ ! "$http_code" =~ ^[1-5][0-9][0-9]$ ]] && flags+="no-http,"
+    (( xhttp )) && flags+="xhttp,"
     flags="${flags%,}"
 
     sans=""
@@ -1023,7 +1076,7 @@ scan_targets() {
     : > "$DONE_FILE"
     : > "$RESULT_FILE"
     export PORT TIMEOUT RESULT_FILE DONE_FILE REF_IP REF_PREFIX STRICT
-    export ALLOW_SUSPECT POPULAR_FILE MAX_SANS MIN_SCORE ALLOW_NO_X25519 JITTER_MS
+    export ALLOW_SUSPECT POPULAR_FILE MAX_SANS MIN_SCORE ALLOW_NO_X25519 JITTER_MS TRANSPORT
 
     info "Scan ${total} hosts: ${label} (threads: ${THREADS})..."
 
@@ -1090,6 +1143,7 @@ Options:
   --out FILE         Write a CSV file.
   --min-score N      Minimum score. Default: 40.
   --jitter N         Add a random delay from 0 to N ms before each check.
+  --transport MODE   Prefer raw TCP or XHTTP. auto, raw, or xhttp. Default: raw.
   --allow-suspect    Keep targets that fail the strict checks.
   --strict           Use only the same subnet. This is the default.
   --no-shuffle       Do not shuffle the target list.
@@ -1098,11 +1152,12 @@ Options:
 
 Environment:
   TOP_N, MAX_PING, PORT, THREADS, TIMEOUT, OUT_CSV, MAX_HOSTS, MIN_SCORE,
-  JITTER_MS, ASSUME_YES, NO_COLOR
+  JITTER_MS, TRANSPORT, ASSUME_YES, NO_COLOR
 
 Checks:
   TCP connect, TLS 1.3, ALPN h2, X25519, certificate validity, certificate
   name match, DNS match to the host or subnet, and an HTTPS response.
+  With --transport xhttp, also a stream-up POST with a streaming body.
 
 In strict mode, the tool rejects a name when the certificate is self-signed,
 the certificate is a CA certificate, the name does not point to the host or
@@ -1130,6 +1185,7 @@ main() {
             --out)        OUT_CSV="${2:-}"; shift 2 ;;
             --min-score)  MIN_SCORE="${2:-}"; MIN_SCORE_EXPLICIT=1; shift 2 ;;
             --jitter)     JITTER_MS="${2:-}"; shift 2 ;;
+            --transport)  TRANSPORT="${2:-}"; shift 2 ;;
             --allow-suspect) ALLOW_SUSPECT=1; shift ;;
             --strict)     STRICT=1; STRICT_EXPLICIT=1; shift ;;
             --no-shuffle) SHUFFLE=0; shift ;;
@@ -1148,6 +1204,10 @@ main() {
     (( TIMEOUT >= 1 && TIMEOUT <= 60 )) || die "TIMEOUT must be from 1 to 60."
     (( MAX_HOSTS >= 1 )) || die "MAX_HOSTS must be at least 1."
     (( MAX_SANS >= 1 )) || die "MAX_SANS must be at least 1."
+    case "$TRANSPORT" in
+        auto|raw|xhttp) ;;
+        *) die "TRANSPORT must be auto, raw, or xhttp." ;;
+    esac
 
     if [[ "$ALLOW_SUSPECT" == "1" && "$MIN_SCORE_EXPLICIT" == "0" ]]; then
         MIN_SCORE=0
@@ -1290,6 +1350,7 @@ main() {
     kv "Port:"         "$PORT"
     kv "Threads:"      "$THREADS"
     kv "Max RTT:"      "${MAX_PING} ms"
+    kv "Transport:"    "$TRANSPORT"
     kv "Strict mode:"  "$([[ "$STRICT" == "1" ]] && echo yes || echo no)"
     echo
 
@@ -1309,7 +1370,7 @@ main() {
 
     # --- Rank -------------------------------------------------------------
     section "Ranking"
-    local rtt sni org icn key sig hcode hver rel ptr score days vcode flags sans tier
+    local rtt sni org icn key sig hcode hver rel ptr score days vcode flags sans tier tr
     local n_total n_done=0
     n_total=$found
     : > "$RANK_FILE"
@@ -1345,13 +1406,14 @@ main() {
     # --- CSV --------------------------------------------------------------
     if [[ -n "$OUT_CSV" ]]; then
         {
-            printf 'IP,SNI,SCORE,RTT_MS,TIER,DNS_MATCH,PTR,HTTP_CODE,HTTP_VERSION,ISSUER,ISSUER_CN,TLS,ALPN,KEY_EXCHANGE,SIG_ALG,CERT_DAYS,CERT_VERIFY,SANS,FLAGS,DEST\n'
+            printf 'IP,SNI,SCORE,RTT_MS,TIER,DNS_MATCH,PTR,HTTP_CODE,HTTP_VERSION,ISSUER,ISSUER_CN,TLS,ALPN,KEY_EXCHANGE,SIG_ALG,CERT_DAYS,CERT_VERIFY,SANS,FLAGS,TRANSPORT,DEST\n'
             LC_ALL=C "${sort_cmd[@]}" "$RANK_FILE" | \
             while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
-                printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s","%s",1.3,h2,%s,%s,%s,%s,"%s","%s",%s:%s\n' \
+                tr="raw"; [[ ",$flags," == *",xhttp,"* ]] && tr="raw+xhttp"
+                printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s","%s",1.3,h2,%s,%s,%s,%s,"%s","%s",%s,%s:%s\n' \
                     "$ip" "$sni" "$score" "$rtt" "$(tier_label "$tier")" "$rel" \
                     "$ptr" "$hcode" "$hver" "$org" "$icn" "$key" "$sig" "$days" \
-                    "$vcode" "$sans" "$flags" "$ip" "$PORT"
+                    "$vcode" "$sans" "$flags" "$tr" "$ip" "$PORT"
             done
         } > "$OUT_CSV"
         ok "CSV file saved: $OUT_CSV"
@@ -1363,7 +1425,7 @@ main() {
     info "Order: same subnet first, then score, then RTT. DNS=exact is the best sign."
     echo
 
-    printf '  %s %s %s %s %s %s %s %s\n' \
+    printf '  %s %s %s %s %s %s %s %s %s\n' \
         "$(pad_to '#' 3)" \
         "$(pad_to 'IP' 15)" \
         "$(pad_to 'SNI' 30)" \
@@ -1371,10 +1433,11 @@ main() {
         "$(pad_to 'RTT' 6)" \
         "$(pad_to 'DNS' 9)" \
         "$(pad_to 'HTTP' 7)" \
+        "$(pad_to 'TRANSPORT' 10)" \
         'ISSUER'
     hr 70
 
-    local rank=0 sc_col sc_str rtt_s http_s issuer_s
+    local rank=0 sc_col sc_str rtt_s http_s issuer_s tr_s
     while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
         rank=$((rank + 1))
         [[ "$TOP_N" -gt 0 && "$rank" -gt "$TOP_N" ]] && break
@@ -1385,9 +1448,10 @@ main() {
 
         rtt_s="$rtt"; [[ "$rtt" == "9999" ]] && rtt_s="--"
         http_s="${hcode:-000}"; [[ -n "$hver" ]] && http_s="$http_s $hver"
+        tr_s="raw"; [[ ",$flags," == *",xhttp,"* ]] && tr_s="raw+xhttp"
         issuer_s="${org:-?}"; [[ -n "$icn" && "$icn" != "$org" ]] && issuer_s="$issuer_s / $icn"
 
-        printf '  %s %s %s %s %s %s %s %s\n' \
+        printf '  %s %s %s %s %s %s %s %s %s\n' \
             "$(pad_to "$rank" 3)" \
             "$(pad_to "$ip" 15)" \
             "${BOLD}$(pad_to "$sni" 30)${N}" \
@@ -1395,6 +1459,7 @@ main() {
             "$(pad_to "$rtt_s" 6)" \
             "$(pad_to "$rel" 9)" \
             "$(pad_to "$http_s" 7)" \
+            "$(pad_to "$tr_s" 10)" \
             "$(pad_to "$issuer_s" 20)"
     done < <(LC_ALL=C "${sort_cmd[@]}" "$RANK_FILE")
 
@@ -1403,15 +1468,17 @@ main() {
 
     # --- Top 3 REALITY targets -------------------------------------------
     box_header "TOP 3 REALITY TARGETS" "$(badge green 'TLS 1.3') $(badge cyan 'h2') $(badge yellow 'X25519')"
-    local r=0 rr
+    local r=0 rr tr_s
     while IFS=$'\037' read -r tier score rtt ip sni rel hcode hver org icn key sig days vcode ptr sans flags; do
         r=$((r + 1))
         (( r > 3 )) && break
         rr="${rtt} ms"; [[ "$rtt" == "9999" ]] && rr="unknown"
+        tr_s="raw"; [[ ",$flags," == *",xhttp,"* ]] && tr_s="raw+xhttp"
         printf '\n  %s%s%s  %s%s%s\n' "$BOLD$G" "#$r" "$N" "$BOLD" "$sni" "$N"
         printf '    %s%-14s%s %s\n' "$DIM" "dest:" "$N" "${ip}:${PORT}"
         printf '    %s%-14s%s ["%s"]\n' "$DIM" "serverNames:" "$N" "$sni"
         printf '    %s%-14s%s %s\n' "$DIM" "serverName:" "$N" "$sni"
+        printf '    %s%-14s%s %s\n' "$DIM" "transport:" "$N" "$tr_s"
         printf '    %s%-14s%s %s (RTT %s, DNS %s, HTTP %s)\n' \
             "$DIM" "score:" "$N" "$score" "$rr" "$rel" "${hcode:-000}"
     done < <(LC_ALL=C "${sort_cmd[@]}" "$RANK_FILE" | head -n3)
