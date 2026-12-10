@@ -135,7 +135,11 @@ POPULAR_DOMAINS=(
 # Temporary files and cleanup
 # ---------------------------------------------------------------------------
 declare -a TMP_ITEMS=()
+declare -a TREE_PIDS=()
 SPINNER_PID=""
+SCAN_PID=""
+SCAN_PGID=""
+SCAN_GROUP=0
 
 register_tmp() { TMP_ITEMS+=("$1"); }
 
@@ -148,8 +152,48 @@ stop_spinner() {
     fi
 }
 
+# Collect a process and all of its descendants. Linux exposes the child list
+# in /proc, so this does not depend on pkill/ps.
+collect_tree() {
+    local pid=$1 child
+    TREE_PIDS+=("$pid")
+    if [[ -r "/proc/$pid/task/$pid/children" ]]; then
+        for child in $(< "/proc/$pid/task/$pid/children"); do
+            [[ -n "$child" ]] && collect_tree "$child"
+        done
+    else
+        for child in $(ps -eo pid=,ppid= 2>/dev/null \
+            | awk -v pp="$pid" '$2 == pp {print $1}'); do
+            [[ -n "$child" ]] && collect_tree "$child"
+        done
+    fi
+}
+
+kill_scan() {
+    local pid=$SCAN_PID group=$SCAN_GROUP pgid=$SCAN_PGID p
+    [[ -z "$pid" ]] && return 0
+    SCAN_PID=""
+    if (( group )) && [[ -n "$pgid" ]]; then
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+        sleep 0.3
+        kill -KILL -- "-$pgid" 2>/dev/null || true
+    else
+        TREE_PIDS=()
+        collect_tree "$pid"
+        for p in ${TREE_PIDS[@]+"${TREE_PIDS[@]}"}; do
+            kill -TERM "$p" 2>/dev/null || true
+        done
+        sleep 0.3
+        for p in ${TREE_PIDS[@]+"${TREE_PIDS[@]}"}; do
+            kill -KILL "$p" 2>/dev/null || true
+        done
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
     local rc=$?
+    kill_scan
     stop_spinner
     local item
     for item in "${TMP_ITEMS[@]:-}"; do
@@ -157,8 +201,16 @@ cleanup() {
     done
     return "$rc"
 }
+
+cancel_scan() {
+    trap - INT TERM
+    stop_spinner
+    kill_scan
+    exit 130
+}
+
 trap cleanup EXIT
-trap 'stop_spinner; exit 130' INT TERM
+trap cancel_scan INT TERM
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -975,8 +1027,22 @@ scan_targets() {
 
     info "Scan ${total} hosts: ${label} (threads: ${THREADS})..."
 
-    xargs -n1 -P "$THREADS" bash "$worker" < "$list_file" &
-    local xpid=$!
+    if command -v setsid >/dev/null 2>&1; then
+        setsid xargs -n1 -P "$THREADS" bash "$worker" < "$list_file" &
+        SCAN_PID=$!
+        SCAN_PGID=$(ps -o pgid= -p "$SCAN_PID" 2>/dev/null | tr -d ' ')
+        if [[ -n "$SCAN_PGID" && "$SCAN_PGID" == "$SCAN_PID" ]]; then
+            SCAN_GROUP=1
+        else
+            SCAN_GROUP=0
+        fi
+    else
+        xargs -n1 -P "$THREADS" bash "$worker" < "$list_file" &
+        SCAN_PID=$!
+        SCAN_GROUP=0
+    fi
+
+    local xpid=$SCAN_PID
 
     while kill -0 "$xpid" 2>/dev/null; do
         done_n=$(wc -l < "$DONE_FILE" 2>/dev/null | tr -d ' ')
@@ -988,7 +1054,10 @@ scan_targets() {
         fi
         sleep 0.15
     done
-    wait "$xpid"
+    wait "$xpid" 2>/dev/null || true
+    SCAN_PID=""
+    SCAN_PGID=""
+    SCAN_GROUP=0
     [[ -t 1 ]] && printf '\r\033[K'
 }
 
