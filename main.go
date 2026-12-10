@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"time"
 )
+
+const version = "2.0.0"
 
 // Options holds every command-line setting in a form that the scanner uses.
 type Options struct {
@@ -30,37 +33,79 @@ func main() {
 		os.Exit(2)
 	}
 
+	uiErr := newUI(os.Stderr)
+	uiErr.Banner("SNI SCANNER FOR VLESS XHTTP REALITY", "v"+version)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
 	ranges, total, err := buildPlan(ctx, opt)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		uiErr.Err("%v", err)
 		os.Exit(1)
 	}
 	if len(ranges) == 0 || total == 0 {
-		fmt.Fprintln(os.Stderr, "error: no targets to scan")
+		uiErr.Err("No targets to scan.")
 		os.Exit(1)
 	}
 
-	fmt.Fprintf(os.Stderr, "Scanning %d IPv4 addresses on port %d with %d workers\n",
-		total, opt.Port, opt.Threads)
+	uiErr.Section("Target selection")
+	uiErr.KV("Target:", targetLabel(opt))
+	uiErr.KV("Addresses:", strconv.FormatUint(total, 10))
+	uiErr.KV("Port:", strconv.Itoa(opt.Port))
+	uiErr.KV("Threads:", strconv.Itoa(opt.Threads))
+	uiErr.KV("Timeout:", fmt.Sprintf("%d ms", opt.Timeout.Milliseconds()))
+	uiErr.KV("Top:", topLabel(opt.Top))
+	if opt.CSVPath != "" {
+		uiErr.KV("CSV:", opt.CSVPath)
+	}
+	if opt.JSONPath != "" {
+		uiErr.KV("JSON:", opt.JSONPath)
+	}
 
-	results := runScan(ctx, opt, ranges, total)
+	uiErr.Section("Scan")
+	rawResults := runScan(ctx, opt, ranges, total, uiErr)
+
+	uiErr.Section("Ranking")
+	results := deduplicate(rawResults, opt.All)
 	sortResults(results)
+	uiErr.OK("Candidates: %d, after deduplication: %d", len(rawResults), len(results))
 
 	if opt.CSVPath != "" {
 		if err := writeCSV(opt.CSVPath, results); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: cannot write CSV: %v\n", err)
+			uiErr.Warn("Cannot write CSV: %v", err)
+		} else {
+			uiErr.OK("CSV saved: %s", opt.CSVPath)
 		}
 	}
 	if opt.JSONPath != "" {
 		if err := writeJSON(opt.JSONPath, results); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: cannot write JSON: %v\n", err)
+			uiErr.Warn("Cannot write JSON: %v", err)
+		} else {
+			uiErr.OK("JSON saved: %s", opt.JSONPath)
 		}
 	}
 
-	printTable(results, opt)
+	uiOut := newUI(os.Stdout)
+	uiOut.Section("Best SNI candidates")
+	printTable(results, opt, uiOut)
+
+	printSummary(results, uiErr)
+	uiErr.Info("Use only a target from the same subnet. A remote target can look suspicious.")
+}
+
+func targetLabel(opt Options) string {
+	if opt.Target == "" {
+		return "auto-detect"
+	}
+	return opt.Target
+}
+
+func topLabel(top int) string {
+	if top == 0 {
+		return "all"
+	}
+	return strconv.Itoa(top)
 }
 
 func parseOptions() (Options, error) {
@@ -73,7 +118,7 @@ func parseOptions() (Options, error) {
 	flag.IntVar(&timeoutMs, "timeout", 3000, "network timeout in milliseconds")
 	flag.IntVar(&opt.Top, "top", 50, "number of rows in the final table; 0 means all")
 	flag.IntVar(&opt.Port, "port", 443, "target TCP port")
-	flag.BoolVar(&opt.All, "all", false, "include FOREIGN_REALITY, SELF_SIGNED, and ERROR_PAGE entries")
+	flag.BoolVar(&opt.All, "all", false, "include FOREIGN_REALITY, SUBNET_PROXY, HRR_UNSUPPORTED, SELF_SIGNED, and ERROR_PAGE entries")
 	flag.StringVar(&opt.CSVPath, "csv", "", "write full results to a CSV file")
 	flag.StringVar(&opt.JSONPath, "json", "", "write full results to a JSON file")
 

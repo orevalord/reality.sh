@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,7 +128,7 @@ func detectExternalIP(ctx context.Context, timeout time.Duration) (net.IP, error
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", "reality-scanner/1.0")
+		req.Header.Set("User-Agent", "reality-scanner/2")
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -158,11 +157,12 @@ func detectExternalIP(ctx context.Context, timeout time.Duration) (net.IP, error
 
 // runScan starts the worker pool and streams addresses into it. It returns the
 // candidates collected so far if the context is canceled by SIGINT.
-func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64) []Result {
+func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64, ui *UI) []Result {
 	jobs := make(chan net.IP)
 	var mu sync.Mutex
 	results := make([]Result, 0)
 	var processed int64
+	var found int64
 
 	var wg sync.WaitGroup
 	wg.Add(opt.Threads)
@@ -173,11 +173,12 @@ func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64) [
 				if ctx.Err() != nil {
 					return
 				}
-				found := scanIP(ctx, ip, opt)
-				if len(found) != 0 {
+				candidates := scanIP(ctx, ip, opt)
+				if len(candidates) != 0 {
 					mu.Lock()
-					results = append(results, found...)
+					results = append(results, candidates...)
 					mu.Unlock()
+					atomic.AddInt64(&found, int64(len(candidates)))
 				}
 				atomic.AddInt64(&processed, 1)
 			}
@@ -192,27 +193,42 @@ func runScan(ctx context.Context, opt Options, ranges []ipRange, total uint64) [
 		close(done)
 	}()
 
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	spinner := ui.NewSpinner(func() string {
+		return fmt.Sprintf("Checked %d/%d, found %d",
+			atomic.LoadInt64(&processed), total, atomic.LoadInt64(&found))
+	})
+	spinner.Start()
 
-	last := int64(-1)
-	for {
-		select {
-		case <-done:
-			fmt.Fprintf(os.Stderr, "\rProcessed %d/%d\n", atomic.LoadInt64(&processed), total)
-			mu.Lock()
-			out := make([]Result, len(results))
-			copy(out, results)
-			mu.Unlock()
-			return out
-		case <-ticker.C:
-			n := atomic.LoadInt64(&processed)
-			if n != last {
-				fmt.Fprintf(os.Stderr, "\rProcessed %d/%d", n, total)
-				last = n
+	if ui.tty {
+		<-done
+	} else {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		last := int64(-1)
+	progressLoop:
+		for {
+			select {
+			case <-done:
+				break progressLoop
+			case <-ticker.C:
+				n := atomic.LoadInt64(&processed)
+				if n != last {
+					ui.Info("Checked %d/%d, found %d", n, total, atomic.LoadInt64(&found))
+					last = n
+				}
 			}
 		}
 	}
+
+	spinner.Stop()
+	ui.OK("Checked %d/%d, found %d candidates",
+		atomic.LoadInt64(&processed), total, atomic.LoadInt64(&found))
+
+	mu.Lock()
+	out := make([]Result, len(results))
+	copy(out, results)
+	mu.Unlock()
+	return out
 }
 
 func produceIPs(ctx context.Context, ranges []ipRange, jobs chan<- net.IP) {
@@ -234,7 +250,7 @@ func produceIPs(ctx context.Context, ranges []ipRange, jobs chan<- net.IP) {
 	}
 }
 
-// scanIP runs the five-stage pipeline for one address. It can return several
+// scanIP runs the six-stage pipeline for one address. It can return several
 // candidates because one certificate can contain several names.
 func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 	if ctx.Err() != nil {
@@ -245,13 +261,7 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 	if err != nil {
 		return nil
 	}
-	if state.Version != tls.VersionTLS13 {
-		return nil
-	}
-	if state.NegotiatedProtocol != "h2" {
-		return nil
-	}
-	if len(state.PeerCertificates) == 0 {
+	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "h2" || len(state.PeerCertificates) == 0 {
 		return nil
 	}
 
@@ -272,43 +282,70 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 			IP:     ip.String(),
 			Domain: domain,
 			Issuer: baseIssuer,
-			TLS13:  true,
-			ALPNH2: true,
-			X25519: true,
 		}
 
-		// Stage 3: DNS anti-REALITY filter.
-		r.DNSMatch = dnsRelation(ctx, domain, ip, opt.Timeout)
-		if r.DNSMatch == DNSMismatch {
+		// Stage 3: DNS anti-REALITY, subnet-proxy, and IPv6 checks.
+		relation, hasIPv6 := dnsRecords(ctx, domain, ip, opt.Timeout)
+		if ctx.Err() != nil {
+			break
+		}
+		r.DNSMatch = relation
+		r.HasIPv6 = hasIPv6
+
+		if relation == DNSMismatch {
 			r.Category = CategoryForeignReality
 			r.Score = 0
 			out = append(out, r)
 			continue
 		}
-
-		// Stage 4: certificate-chain validation and RTT measurement.
-		start := time.Now()
-		validState, validErr := tlsHandshake(ctx, ip, opt.Port, domain, false, opt.Timeout)
-		r.RTTMs = time.Since(start).Milliseconds()
-		if ctx.Err() != nil {
-			break
-		}
-		if validErr != nil {
-			r.Category = CategorySelfSigned
-			if insecureState, insecureErr := tlsHandshake(ctx, ip, opt.Port, domain, true, opt.Timeout); insecureErr == nil &&
-				len(insecureState.PeerCertificates) > 0 {
-				r.Issuer = issuerName(insecureState.PeerCertificates[0])
-			}
+		if relation == DNSSubnet {
+			r.Category = CategorySubnetProxy
 			r.Score = computeScore(r)
 			out = append(out, r)
 			continue
 		}
-		if len(validState.PeerCertificates) > 0 {
-			r.Issuer = issuerName(validState.PeerCertificates[0])
+
+		// Stage 4: uTLS Chrome handshake, HRR detection, certificate check.
+		hrr, handshakeState, handshakeErr, rttMs := utlsChromeHandshake(ctx, ip, opt.Port, domain, opt.Timeout)
+		if ctx.Err() != nil {
+			break
+		}
+		r.HRRDetected = hrr
+		r.RTTMs = rttMs
+
+		if hrr {
+			r.Category = CategoryHRRUnsupported
+			r.Score = 0
+			out = append(out, r)
+			continue
+		}
+		if handshakeErr != nil {
+			r.Category = CategoryErrorPage
+			r.Score = computeScore(r)
+			out = append(out, r)
+			continue
+		}
+		if handshakeState.Version != tls.VersionTLS13 || handshakeState.NegotiatedProtocol != "h2" {
+			r.Category = CategoryErrorPage
+			r.Score = computeScore(r)
+			out = append(out, r)
+			continue
 		}
 
-		// Stage 5: HTTP/2 analysis and stub detection.
-		info := analyzeHTTP(ctx, ip, domain, opt)
+		r.RealityCompat = true
+		if len(handshakeState.PeerCertificates) > 0 {
+			r.Issuer = issuerName(handshakeState.PeerCertificates[0])
+		}
+		if err := verifyCertificate(handshakeState.PeerCertificates, domain); err != nil {
+			r.Category = CategorySelfSigned
+			r.Score = computeScore(r)
+			out = append(out, r)
+			continue
+		}
+		r.CertValid = true
+
+		// Stage 5: strict HTTP/2 analysis and production signals.
+		info := analyzeHTTP2(ctx, ip, domain, opt)
 		if ctx.Err() != nil {
 			break
 		}
@@ -316,6 +353,11 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 		r.BodyBytes = info.BodyBytes
 		r.Title = info.Title
 		r.RedirectLocation = info.Location
+		r.SignalL = info.SignalL
+		r.SignalR = info.SignalR
+		r.SignalC = info.SignalC
+		r.SignalK = info.SignalK
+		r.Signals = buildSignals(r.SignalL, r.SignalR, r.SignalC, r.SignalK)
 		r.Stub = info.Stub
 		r.StaticRefs = info.StaticRefs
 		r.Category = classify(r)
@@ -327,7 +369,7 @@ func scanIP(ctx context.Context, ip net.IP, opt Options) []Result {
 
 // tlsHandshake opens one TCP connection and performs a TLS 1.3 handshake.
 // X25519 is the only offered key-exchange group, so a successful handshake
-// proves the X25519 requirement.
+// proves the X25519 requirement for Stage 2.
 func tlsHandshake(ctx context.Context, ip net.IP, port int, serverName string, insecure bool, timeout time.Duration) (tls.ConnectionState, error) {
 	var state tls.ConnectionState
 
@@ -354,6 +396,45 @@ func tlsHandshake(ctx context.Context, ip net.IP, port int, serverName string, i
 
 	state = conn.ConnectionState()
 	return state, nil
+}
+
+// dnsRecords returns the A/AAAA relation and the IPv6 flag for one domain.
+func dnsRecords(ctx context.Context, domain string, ip net.IP, timeout time.Duration) (string, bool) {
+	target := ip.To4()
+	if target == nil {
+		return DNSMismatch, false
+	}
+
+	aCtx, aCancel := context.WithTimeout(ctx, timeout)
+	aRecords, _ := net.DefaultResolver.LookupIP(aCtx, "ip4", domain)
+	aCancel()
+
+	aaaaCtx, aaaaCancel := context.WithTimeout(ctx, timeout)
+	aaaaRecords, _ := net.DefaultResolver.LookupIP(aaaaCtx, "ip6", domain)
+	aaaaCancel()
+
+	hasIPv6 := len(aaaaRecords) > 0
+	if len(aRecords) == 0 {
+		return DNSMismatch, hasIPv6
+	}
+
+	subnet := false
+	for _, candidate := range aRecords {
+		ip4 := candidate.To4()
+		if ip4 == nil {
+			continue
+		}
+		if ip4.Equal(target) {
+			return DNSExact, hasIPv6
+		}
+		if ip4[0] == target[0] && ip4[1] == target[1] && ip4[2] == target[2] {
+			subnet = true
+		}
+	}
+	if subnet {
+		return DNSSubnet, hasIPv6
+	}
+	return DNSMismatch, hasIPv6
 }
 
 // extractDomains returns the names from the certificate SAN and CommonName.
@@ -421,36 +502,44 @@ func issuerName(cert *x509.Certificate) string {
 	return strings.TrimSpace(cert.Issuer.CommonName)
 }
 
-// dnsRelation compares the A records of a domain with the scanned address.
-func dnsRelation(ctx context.Context, domain string, ip net.IP, timeout time.Duration) string {
-	target := ip.To4()
-	if target == nil {
-		return DNSMismatch
+// deduplicate groups variants by (IP, root domain). It keeps the best score,
+// then the lowest RTT, then the non-www name. --all disables deduplication.
+func deduplicate(results []Result, all bool) []Result {
+	if all || len(results) < 2 {
+		return results
 	}
 
-	rctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ips, err := net.DefaultResolver.LookupIP(rctx, "ip4", domain)
-	if err != nil || len(ips) == 0 {
-		return DNSMismatch
-	}
-
-	subnet := false
-	for _, candidate := range ips {
-		ip4 := candidate.To4()
-		if ip4 == nil {
+	index := make(map[string]int, len(results))
+	out := make([]Result, 0, len(results))
+	for _, r := range results {
+		key := r.IP + "|" + rootDomain(r.Domain)
+		if at, ok := index[key]; ok {
+			if betterVariant(r, out[at]) {
+				out[at] = r
+			}
 			continue
 		}
-		if ip4.Equal(target) {
-			return DNSExact
-		}
-		if ip4[0] == target[0] && ip4[1] == target[1] && ip4[2] == target[2] {
-			subnet = true
-		}
+		index[key] = len(out)
+		out = append(out, r)
 	}
-	if subnet {
-		return DNSSubnet
+	return out
+}
+
+func rootDomain(domain string) string {
+	return strings.TrimPrefix(strings.ToLower(domain), "www.")
+}
+
+func betterVariant(a, b Result) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
 	}
-	return DNSMismatch
+	if a.RTTMs != b.RTTMs {
+		return a.RTTMs < b.RTTMs
+	}
+	aWWW := strings.HasPrefix(strings.ToLower(a.Domain), "www.")
+	bWWW := strings.HasPrefix(strings.ToLower(b.Domain), "www.")
+	if aWWW != bWWW {
+		return !aWWW
+	}
+	return a.Domain < b.Domain
 }

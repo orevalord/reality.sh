@@ -98,10 +98,11 @@ func TestClassify(t *testing.T) {
 		r    Result
 		want string
 	}{
-		{"live site", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 3}, CategoryLiveSite},
-		{"stub signature", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 3, Stub: true}, CategoryStubPage},
-		{"small body", Result{HTTPStatus: 200, BodyBytes: 1000, StaticRefs: 3}, CategoryStubPage},
-		{"zero static references", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 0}, CategoryStubPage},
+		{"live site", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 3, Signals: "L"}, CategoryLiveSite},
+		{"suspect stub", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 3}, CategorySuspectStub},
+		{"stub signature", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 3, Stub: true, Signals: "L"}, CategoryStubPage},
+		{"small body", Result{HTTPStatus: 200, BodyBytes: 1000, StaticRefs: 3, Signals: "L"}, CategoryStubPage},
+		{"zero static references", Result{HTTPStatus: 200, BodyBytes: 5000, StaticRefs: 0, Signals: "L"}, CategoryStubPage},
 		{"redirect", Result{HTTPStatus: 301}, CategoryRedirect},
 		{"http error", Result{HTTPStatus: 404}, CategoryErrorPage},
 		{"no response", Result{HTTPStatus: 0}, CategoryErrorPage},
@@ -119,10 +120,9 @@ func TestClassify(t *testing.T) {
 
 func TestComputeScore(t *testing.T) {
 	base := Result{
-		TLS13:    true,
-		X25519:   true,
-		ALPNH2:   true,
-		DNSMatch: DNSExact,
+		RealityCompat: true,
+		CertValid:     true,
+		DNSMatch:      DNSExact,
 	}
 
 	tests := []struct {
@@ -131,43 +131,51 @@ func TestComputeScore(t *testing.T) {
 		want int
 	}{
 		{
-			name: "live exact",
+			name: "live exact all signals",
 			r: func() Result {
 				r := base
 				r.Category = CategoryLiveSite
 				r.HTTPStatus = 200
-				r.BodyBytes = 12000
-				r.Title = "Example"
 				r.RTTMs = 20
+				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
 				return r
 			}(),
 			want: 100,
 		},
 		{
-			name: "live subnet",
+			name: "live exact links only",
 			r: func() Result {
 				r := base
-				r.DNSMatch = DNSSubnet
 				r.Category = CategoryLiveSite
 				r.HTTPStatus = 200
-				r.BodyBytes = 12000
-				r.Title = "Example"
 				r.RTTMs = 100
+				r.SignalL = true
 				return r
 			}(),
 			want: 87,
 		},
 		{
-			name: "stub exact",
+			name: "suspect stub exact",
 			r: func() Result {
 				r := base
-				r.Category = CategoryStubPage
+				r.Category = CategorySuspectStub
 				r.HTTPStatus = 200
-				r.BodyBytes = 1000
 				r.RTTMs = 20
 				return r
 			}(),
 			want: 50,
+		},
+		{
+			name: "stub page high risk tld",
+			r: func() Result {
+				r := base
+				r.Category = CategoryStubPage
+				r.HTTPStatus = 200
+				r.RTTMs = 20
+				r.Domain = "xxqw.kittenflowers.top"
+				return r
+			}(),
+			want: 25,
 		},
 		{
 			name: "redirect exact",
@@ -178,7 +186,7 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				return r
 			}(),
-			want: 40,
+			want: 30,
 		},
 		{
 			name: "error page exact",
@@ -189,12 +197,25 @@ func TestComputeScore(t *testing.T) {
 				r.RTTMs = 20
 				return r
 			}(),
-			want: 25,
+			want: 10,
+		},
+		{
+			name: "subnet proxy",
+			r: func() Result {
+				r := base
+				r.RealityCompat = false
+				r.CertValid = false
+				r.DNSMatch = DNSSubnet
+				r.Category = CategorySubnetProxy
+				return r
+			}(),
+			want: 0,
 		},
 		{
 			name: "self signed exact",
 			r: func() Result {
 				r := base
+				r.CertValid = false
 				r.Category = CategorySelfSigned
 				r.RTTMs = 20
 				return r
@@ -210,6 +231,29 @@ func TestComputeScore(t *testing.T) {
 				return r
 			}(),
 			want: 0,
+		},
+		{
+			name: "hrr unsupported",
+			r: func() Result {
+				r := base
+				r.HRRDetected = true
+				r.Category = CategoryHRRUnsupported
+				return r
+			}(),
+			want: 0,
+		},
+		{
+			name: "live high risk tld",
+			r: func() Result {
+				r := base
+				r.Category = CategoryLiveSite
+				r.HTTPStatus = 200
+				r.RTTMs = 20
+				r.SignalL, r.SignalR, r.SignalC, r.SignalK = true, true, true, true
+				r.Domain = "example.top"
+				return r
+			}(),
+			want: 90,
 		},
 	}
 
@@ -279,6 +323,144 @@ func TestHasStubSignature(t *testing.T) {
 	}
 }
 
+func TestCountInternalLinks(t *testing.T) {
+	body := []byte(`
+		<a href="/about">About</a>
+		<a href="/about">About again</a>
+		<a href="/contact">Contact</a>
+		<a href="https://example.com/blog">Blog</a>
+		<a href="https://example.com/blog#top">Blog anchor</a>
+		<a href="/docs">Docs</a>
+		<a href="/">Root</a>
+		<a href="#section">Anchor</a>
+		<a href="https://other.com/x">External</a>
+		<a href="mailto:a@b.c">Mail</a>
+		<a href="page.html">Relative</a>
+		<a href="?q=1">Query</a>
+	`)
+	if got := countInternalLinks(body, "example.com"); got != 5 {
+		t.Fatalf("countInternalLinks() = %d, want 5", got)
+	}
+}
+
+func TestHasProductionMarker(t *testing.T) {
+	tests := []struct {
+		body string
+		want bool
+	}{
+		{`<script src="https://mc.yandex.ru/metrika/tag.js"></script>`, true},
+		{`<link rel="stylesheet" href="/wp-content/themes/x/style.css">`, true},
+		{`<meta name="description" content="x">`, true},
+		{`<html><body>plain</body></html>`, false},
+	}
+	for _, test := range tests {
+		if got := hasProductionMarker([]byte(test.body)); got != test.want {
+			t.Fatalf("hasProductionMarker(%q) = %v, want %v", test.body, got, test.want)
+		}
+	}
+}
+
+func TestBuildSignals(t *testing.T) {
+	tests := []struct {
+		l, r, c, k bool
+		want       string
+	}{
+		{true, false, true, false, "LC"},
+		{true, true, true, true, "LRCK"},
+		{false, false, false, false, ""},
+	}
+	for _, test := range tests {
+		if got := buildSignals(test.l, test.r, test.c, test.k); got != test.want {
+			t.Fatalf("buildSignals() = %q, want %q", got, test.want)
+		}
+	}
+}
+
+func TestHighRiskTLD(t *testing.T) {
+	tests := []struct {
+		domain string
+		want   bool
+	}{
+		{"example.top", true},
+		{"example.site", true},
+		{"example.shop", true},
+		{"example.online", true},
+		{"example.space", true},
+		{"example.tools", true},
+		{"example.vip", true},
+		{"example.xyz", true},
+		{"example.click", true},
+		{"example.cfd", true},
+		{"example.com", false},
+		{"example.top.com", false},
+		{"mytop", false},
+	}
+	for _, test := range tests {
+		if got := highRiskTLD(test.domain); got != test.want {
+			t.Fatalf("highRiskTLD(%q) = %v, want %v", test.domain, got, test.want)
+		}
+	}
+}
+
+func TestDeduplicate(t *testing.T) {
+	results := []Result{
+		{IP: "1.2.3.4", Domain: "example.com", Score: 90, RTTMs: 20},
+		{IP: "1.2.3.4", Domain: "www.example.com", Score: 80, RTTMs: 10},
+		{IP: "1.2.3.4", Domain: "other.com", Score: 50, RTTMs: 5},
+		{IP: "1.2.3.5", Domain: "example.com", Score: 70, RTTMs: 5},
+	}
+
+	if got := len(deduplicate(results, false)); got != 3 {
+		t.Fatalf("deduplicated length = %d, want 3", got)
+	}
+	if got := len(deduplicate(results, true)); got != 4 {
+		t.Fatalf("--all length = %d, want 4", got)
+	}
+
+	tie := []Result{
+		{IP: "1.2.3.4", Domain: "www.example.com", Score: 90, RTTMs: 20},
+		{IP: "1.2.3.4", Domain: "example.com", Score: 90, RTTMs: 20},
+	}
+	got := deduplicate(tie, false)
+	if len(got) != 1 || got[0].Domain != "example.com" {
+		t.Fatalf("tie-breaker = %+v, want example.com", got)
+	}
+
+	rttTie := []Result{
+		{IP: "1.2.3.4", Domain: "example.com", Score: 90, RTTMs: 30},
+		{IP: "1.2.3.4", Domain: "www.example.com", Score: 90, RTTMs: 10},
+	}
+	got = deduplicate(rttTie, false)
+	if len(got) != 1 || got[0].Domain != "www.example.com" {
+		t.Fatalf("rtt tie-breaker = %+v, want www.example.com", got)
+	}
+}
+
+func TestRootDomain(t *testing.T) {
+	tests := []struct {
+		domain string
+		want   string
+	}{
+		{"www.example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"WWW.Example.COM", "example.com"},
+	}
+	for _, test := range tests {
+		if got := rootDomain(test.domain); got != test.want {
+			t.Fatalf("rootDomain(%q) = %q, want %q", test.domain, got, test.want)
+		}
+	}
+}
+
+func TestHRRMagic(t *testing.T) {
+	if len(hrrRandom) != 32 {
+		t.Fatalf("len(hrrRandom) = %d, want 32", len(hrrRandom))
+	}
+	if hrrRandom[0] != 0xCF || hrrRandom[31] != 0x9C {
+		t.Fatalf("unexpected HRR magic bounds: %02x ... %02x", hrrRandom[0], hrrRandom[31])
+	}
+}
+
 func TestSortResults(t *testing.T) {
 	results := []Result{
 		{IP: "10.0.0.2", Domain: "b.example", Score: 100, RTTMs: 20},
@@ -294,18 +476,21 @@ func TestSortResults(t *testing.T) {
 func TestVisibleResults(t *testing.T) {
 	results := []Result{
 		{Category: CategoryLiveSite, Score: 100},
-		{Category: CategoryStubPage, Score: 50},
-		{Category: CategoryRedirect, Score: 40},
-		{Category: CategoryErrorPage, Score: 25},
+		{Category: CategorySuspectStub, Score: 50},
+		{Category: CategoryStubPage, Score: 35},
+		{Category: CategoryRedirect, Score: 30},
+		{Category: CategoryErrorPage, Score: 10},
 		{Category: CategorySelfSigned, Score: 0},
+		{Category: CategorySubnetProxy, Score: 0},
+		{Category: CategoryHRRUnsupported, Score: 0},
 		{Category: CategoryForeignReality, Score: 0},
 	}
 
-	if got := len(visibleResults(results, false, 0)); got != 3 {
-		t.Fatalf("visible without --all = %d, want 3", got)
+	if got := len(visibleResults(results, false, 0)); got != 4 {
+		t.Fatalf("visible without --all = %d, want 4", got)
 	}
-	if got := len(visibleResults(results, true, 0)); got != 6 {
-		t.Fatalf("visible with --all = %d, want 6", got)
+	if got := len(visibleResults(results, true, 0)); got != 9 {
+		t.Fatalf("visible with --all = %d, want 9", got)
 	}
 	if got := len(visibleResults(results, false, 2)); got != 2 {
 		t.Fatalf("visible with --top 2 = %d, want 2", got)
